@@ -1,0 +1,102 @@
+name: Check dist build
+
+on:
+  push:
+    paths:
+      - 'resources/js/**'
+      - 'resources/dist/**'
+      - 'bin/build.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/check-dist-build.yml'
+  pull_request:
+    paths:
+      - 'resources/js/**'
+      - 'resources/dist/**'
+      - 'bin/build.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/check-dist-build.yml'
+
+jobs:
+  check-dist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Ensure resources/dist is rebuilt when sources change
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          # Determine the commit range to inspect.
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="$PR_BASE_SHA"
+          elif [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            # New branch: compare with the default branch.
+            BASE=$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)
+          else
+            BASE="$PUSH_BEFORE"
+          fi
+
+          CHANGED=$(git diff --name-only "$BASE" HEAD)
+          echo "Changed files between $BASE and HEAD:"
+          echo "$CHANGED"
+
+          # Sources are bundled, so there is no 1:1 mapping between source and dist files:
+          # any change under resources/js/ must come with a change under resources/dist/.
+          CHANGED_SRC=$(echo "$CHANGED" | grep '^resources/js/' || true)
+          CHANGED_DIST=$(echo "$CHANGED" | grep '^resources/dist/' || true)
+
+          if [ -n "$CHANGED_SRC" ] && [ -z "$CHANGED_DIST" ]; then
+            while IFS= read -r SRC; do
+              echo "::error file=$SRC::$SRC was modified but resources/dist/ was not rebuilt. Run 'npm run build' and commit resources/dist/."
+            done <<< "$CHANGED_SRC"
+            exit 1
+          fi
+
+          echo "resources/dist is in sync with resources/js changes."
+
+  verify-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 'lts/*'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build assets
+        run: npm run build
+
+      - name: Ensure committed resources/dist matches a fresh build
+        run: |
+          if ! git diff --exit-code --stat -- resources/dist; then
+            echo "::error::resources/dist is out of date with resources/js. Run 'npm ci && npm run build' and commit resources/dist/."
+            exit 1
+          fi
+
+          UNTRACKED=$(git ls-files --others --exclude-standard -- resources/dist)
+          if [ -n "$UNTRACKED" ]; then
+            echo "::error::The build produced untracked files in resources/dist: $UNTRACKED"
+            exit 1
+          fi
+
+          echo "resources/dist matches a fresh build."
